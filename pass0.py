@@ -16,7 +16,14 @@ version will live under:
   - EQU lines are collected (and kept in the output, in order)
   - INCLUDE lines are replaced by the included tape's content;
     per-slot RP preservation on the deck is what makes the
-    interleaved reading work, exactly as on the planned firmware
+    interleaved reading work, exactly as on the planned firmware.
+    With a loader (the asm68k.py driver) resolution is strict:
+    paths resolve relative to the including file, each inclusion
+    is loaded afresh (so a file may be included more than once),
+    and a missing file, a cycle, or nesting past the limit is a
+    hard IncludeError naming the chain. Without one, the legacy
+    pre-registered INCLUDE_MAP slots are used and a miss is only
+    noted in the stats (the pass0.main prototype flow)
 
 Everything Pass 0 does not understand is counted and listed, so the
 report shows where the real source escapes the design assumptions.
@@ -180,19 +187,103 @@ def classify_equ_expr(e: str) -> str:
 
 DIRECTIVES = {"ORG", "END", "EVEN", "INCLUDE", "EQU", "SET", "DC", "DS"}
 
+# Strict INCLUDE (the asm68k.py driver): nesting beyond this many
+# files is an error, and so is a cycle or a missing file -- the
+# message names the include chain. (The legacy pre-registered-slot
+# mode below keeps its historical depth cap of 4 and merely notes
+# a miss in the analysis stats.)
+MAX_INCLUDE_DEPTH = 16
+
+
+class IncludeError(Exception):
+    """Fatal INCLUDE problem: missing file, cycle, or too deep."""
+
 
 class Pass0:
-    def __init__(self, deck: td.TapeDeck, out_slot: int) -> None:
+    # Tape slots an INCLUDE expansion may occupy, one per nesting
+    # depth (the including file's read pointer lives in its own
+    # slot, so each open file needs a distinct one). Excluded:
+    # SLOT_ASM (the root source), SLOT_FORMATTED (the output) and
+    # slot 3 (pass 0.5's intermediate tape).
+    INCLUDE_SLOTS = [s for s in range(td.NUM_SLOTS)
+                     if s not in (SLOT_ASM, SLOT_FORMATTED, 3)]
+
+    def __init__(self, deck: td.TapeDeck, out_slot: int,
+                 include_loader=None, root_canon: str | None = None,
+                 root_name: str | None = None) -> None:
         self.deck = deck
         self.out_slot = out_slot
         self.st = Stats()
+        # INCLUDE resolution, two modes:
+        #  - include_loader given (the asm68k.py driver): strict
+        #    mode. The loader resolves a file name written in the
+        #    source to (canonical path, display name), loading the
+        #    file into the slot pass 0 hands it; a missing file
+        #    raises IncludeError, and pass 0 itself rejects cycles
+        #    and excessive nesting, naming the chain.
+        #  - include_loader None: legacy mode (the pass0.main
+        #    prototype flow) -- included files were pre-loaded into
+        #    fixed slots registered in INCLUDE_MAP, and a miss is
+        #    analysis data (st.equ_other), not an error.
+        self.include_loader = include_loader
+        # provenance per slot: canonical path (the base for relative
+        # INCLUDE resolution) and display name (listings, messages)
+        self.slot_canon: dict[int, str] = {}
+        self.slot_name: dict[int, str] = {}
+        # the live include stack: [(canonical path, display name)]
+        self.include_chain: list[tuple[str, str]] = []
+        if root_canon is not None:
+            self.slot_canon[SLOT_ASM] = root_canon
+            self.slot_name[SLOT_ASM] = root_name or root_canon
+            self.include_chain.append(
+                (root_canon, self.slot_name[SLOT_ASM]))
         # provenance of each formatted line, in output order:
-        # (source slot, line number in that file, raw line text)
-        self.origins: list[tuple[int, int, str]] = []
+        # (source file display name, line number in that file,
+        # raw line text)
+        self.origins: list[tuple[str, int, str]] = []
         # every raw line read, in encounter order (INCLUDE expansions
-        # interleaved): [slot, line number, raw text, formatted index
-        # or None when the line produced no formatted line]
+        # interleaved): [file display name, line number, raw text,
+        # formatted index or None when the line produced no
+        # formatted line]
         self.source_map: list[list] = []
+
+    def _slot_for_depth(self, depth: int) -> int:
+        if depth - 1 >= len(self.INCLUDE_SLOTS):
+            raise IncludeError(
+                f"INCLUDE nested too deep: no tape slot for depth "
+                f"{depth} (pool of {len(self.INCLUDE_SLOTS)})")
+        return self.INCLUDE_SLOTS[depth - 1]
+
+    def _include(self, operand_raw: str, slot: int, depth: int,
+                 where: str) -> None:
+        """Strict INCLUDE: resolve via the loader, then expand,
+        rejecting cycles and excessive nesting by name."""
+        m = re.search(r'"([^"]*)"', operand_raw)
+        if m:
+            fname = m.group(1)
+        else:
+            toks = operand_raw.split()
+            fname = toks[0] if toks else ""
+        if not fname:
+            raise IncludeError(f"INCLUDE with no file name ({where})")
+        chain = " -> ".join(d for _, d in self.include_chain)
+        if depth + 1 > MAX_INCLUDE_DEPTH:
+            raise IncludeError(
+                f"INCLUDE nested too deep (limit "
+                f"{MAX_INCLUDE_DEPTH}): {chain} -> {fname} ({where})")
+        inc_slot = self._slot_for_depth(depth + 1)
+        canon, display = self.include_loader(
+            self.slot_canon.get(slot), fname, inc_slot, where)
+        if any(c == canon for c, _ in self.include_chain):
+            raise IncludeError(
+                f"INCLUDE cycle: {chain} -> {display} ({where})")
+        self.slot_canon[inc_slot] = canon
+        self.slot_name[inc_slot] = display
+        self.include_chain.append((canon, display))
+        try:
+            self.process_slot(inc_slot, depth + 1)
+        finally:
+            self.include_chain.pop()
 
     def write_out(self, line: str) -> None:
         self.deck.select(self.out_slot)
@@ -217,8 +308,9 @@ class Pass0:
             lineno += 1
             st.input_lines[slot] += 1
             st.input_bytes[slot] += len(raw) + 1
-            where = f"slot{slot}:{lineno}"
-            map_rec = [slot, lineno, raw, None]
+            disp = self.slot_name.get(slot, f"slot{slot}")
+            where = f"{disp}:{lineno}"
+            map_rec = [disp, lineno, raw, None]
             self.source_map.append(map_rec)
             if raw.strip() == "":
                 st.blank_lines += 1
@@ -262,12 +354,16 @@ class Pass0:
                 self.register_label(label.upper(), label)
             if mnemonic_u == "INCLUDE":
                 st.includes += 1
-                m = re.search(r'"([^"]*)"', operand_raw)
-                fname = m.group(1).upper() if m else operand.strip().upper()
-                if depth >= 4 or fname not in INCLUDE_MAP:
-                    st.equ_other.append(("INCLUDE?", fname, where))
+                if self.include_loader is None:
+                    # legacy mode: pre-registered slots (see __init__)
+                    m = re.search(r'"([^"]*)"', operand_raw)
+                    fname = m.group(1).upper() if m else operand.strip().upper()
+                    if depth >= 4 or fname not in INCLUDE_MAP:
+                        st.equ_other.append(("INCLUDE?", fname, where))
+                        continue
+                    self.process_slot(INCLUDE_MAP[fname], depth + 1)
                     continue
-                self.process_slot(INCLUDE_MAP[fname], depth + 1)
+                self._include(operand_raw, slot, depth, where)
                 continue
             if mnemonic_u:
                 base, _, suffix = mnemonic_u.partition(".")
@@ -290,7 +386,7 @@ class Pass0:
             line_out = " ".join(parts)
             if not label:
                 line_out = " " + line_out  # format v2: keep the column rule
-            self.origins.append((slot, lineno, raw))
+            self.origins.append((disp, lineno, raw))
             map_rec[3] = len(self.origins) - 1
             self.write_out(line_out)
 

@@ -549,6 +549,12 @@ def pass1(mains, ev, values, decisions, errors):
             b = ev.operand(rec, 1, LC) or 2
             LC += (-LC) % b
             continue
+        if name == "EVEN":
+            # EVEN is ALIGN with the boundary fixed at 2: at most
+            # one pad byte. Pass 2 emits the same count (as $00),
+            # so the two passes agree by construction.
+            LC += (-LC) % 2
+            continue
         if name == "DS":
             cnt = ev.operand(rec, 1, LC)
             if cnt is None:
@@ -609,6 +615,15 @@ def pass2(mains, ev, values, decisions, errors, listing=None):
             b = ev.operand(rec, 1, LC) or 2
             start = LC
             while LC % b:
+                image[LC] = 0x00
+                LC += 1
+            if ent is not None:
+                ent["addr"] = start
+                ent["data"] = bytes(LC - start)
+            continue
+        if name == "EVEN":
+            start = LC
+            while LC % 2:
                 image[LC] = 0x00
                 LC += 1
             if ent is not None:

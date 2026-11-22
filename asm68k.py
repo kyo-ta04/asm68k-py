@@ -24,7 +24,11 @@ original source lines (comments included, original line numbers,
 INCLUDEs expanded in place), with EQU values shown and a symbol
 table at the end. "-" writes the listing to stdout.
 
-INCLUDE lines are resolved relative to the including file.
+INCLUDE lines are resolved relative to the including file
+(falling back to the root source's directory); a missing file,
+an include cycle, or excessive nesting is a hard error naming
+the chain. EVEN aligns the location counter to an even address
+with a single $00 pad byte when odd.
 Exit status: 0 = ok (and identical, when --check is given),
 1 = check mismatch, 2 = assembly error.
 """
@@ -43,38 +47,36 @@ import pass05 as P05
 import pass12 as P12
 
 
-SLOT_DISPLAY: dict[int, str] = {}
+def make_include_loader(deck: td.TapeDeck, root_canon: str):
+    """Build pass 0's strict INCLUDE resolver.
 
+    A file name written in the source is resolved relative to the
+    INCLUDING file's directory, falling back to the root source's
+    directory. The file is loaded into the tape slot pass 0 hands
+    over (one per nesting depth), afresh at every inclusion, so a
+    file may be included more than once and two files may share a
+    basename. A missing file raises P0.IncludeError naming the
+    path; cycles and depth are policed by pass 0 itself.
+    """
+    root_dir = os.path.dirname(root_canon)
 
-def register_includes(deck: td.TapeDeck, path: str, slot_counter: list[int],
-                      loaded: set[str] | None = None) -> None:
-    """Load INCLUDEd files (recursively) into free tape slots."""
-    if loaded is None:
-        loaded = set()
-    try:
-        with open(path, "rb") as f:
-            raw = f.read()
-    except OSError:
-        return
-    text = raw.decode("latin-1")
-    base = os.path.dirname(os.path.abspath(path))
-    for m in re.finditer(r'INCLUDE\s+"?([^"\s;]+)"?', text, re.I):
-        fname = m.group(1)
-        key = os.path.basename(fname).upper()
-        if key in loaded:
-            continue
-        loaded.add(key)
-        inc_path = os.path.join(base, fname)
-        if not os.path.exists(inc_path):
-            inc_path = os.path.join(base, os.path.basename(fname))
-        if not os.path.exists(inc_path):
-            continue
-        slot = slot_counter[0]
-        slot_counter[0] += 1
-        deck.load_file(slot, inc_path)
-        P0.INCLUDE_MAP[key] = slot
-        SLOT_DISPLAY[slot] = fname
-        register_includes(deck, inc_path, slot_counter, loaded)
+    def loader(including_canon, fname, slot, where):
+        base = (os.path.dirname(including_canon)
+                if including_canon else root_dir)
+        cand = os.path.normpath(os.path.join(base, fname))
+        if not os.path.isfile(cand):
+            alt = os.path.normpath(os.path.join(root_dir, fname))
+            if os.path.isfile(alt):
+                cand = alt
+            else:
+                raise P0.IncludeError(
+                    f"INCLUDE file not found: {fname!r} "
+                    f"(included from {where}; tried {cand})")
+        canon = os.path.realpath(cand)
+        deck.load_file(slot, canon)
+        return canon, fname
+
+    return loader
 
 
 def assemble(path: str, want_listing: bool = False):
@@ -86,13 +88,14 @@ def assemble(path: str, want_listing: bool = False):
     """
     deck = td.TapeDeck()
     deck.load_file(P0.SLOT_ASM, path)
-    register_includes(deck, path, [10])
+    root_canon = os.path.realpath(path)
+    loader = make_include_loader(deck, root_canon)
     deck.select(P0.SLOT_FORMATTED)
     deck.new_tape()
-    p0 = P0.Pass0(deck, P0.SLOT_FORMATTED)
+    p0 = P0.Pass0(deck, P0.SLOT_FORMATTED, include_loader=loader,
+                  root_canon=root_canon,
+                  root_name=os.path.basename(path))
     p0.process_slot(P0.SLOT_ASM, 0)
-    if p0.st.equ_other:
-        pass  # INCLUDE misses etc. are tolerated if nothing else breaks
     p5 = P05.Pass05(deck)
     lines = p5.read_lines()
     p5.run(lines)
@@ -115,6 +118,19 @@ def assemble(path: str, want_listing: bool = False):
     entries = [] if want_listing else None
     image, _end = P12.pass2(mains, ev, values, decisions, errors,
                             listing=entries)
+    # Point pass 1/2 errors at the real source file:line via
+    # pass 0's provenance (their "(line N)" counts formatted lines).
+    def locate(e: str) -> str:
+        m = re.search(r"\(line (\d+)\)", e)
+        if not m:
+            return e
+        n = int(m.group(1))
+        if 1 <= n <= len(p0.origins):
+            fname, lineno, _raw = p0.origins[n - 1]
+            return e[:m.start()] + f"({fname}:{lineno})" + e[m.end():]
+        return e
+
+    errors = [locate(e) for e in errors]
     unresolved = [p5.symbols.names[i - 1] for i in range(1, len(values))
                   if values[i] is None]
     info = None
@@ -124,16 +140,9 @@ def assemble(path: str, want_listing: bool = False):
             if r["opcode"] == "EQU" and r["label"]:
                 equ[r["line"]] = (p5.symbols.names[r["label"] - 1],
                                   values[r["label"]])
-        slot_names = {P0.SLOT_ASM: os.path.basename(path)}
-        for inc_name, inc_slot in P0.INCLUDE_MAP.items():
-            slot_names.setdefault(inc_slot, inc_name)
-        slot_names.update(SLOT_DISPLAY)
-        origins = [(slot_names.get(slot, f"slot{slot}"), lineno, raw)
-                   for slot, lineno, raw in p0.origins]
-        source_map = [(slot_names.get(rec[0], f"slot{rec[0]}"),
-                       rec[1], rec[2], rec[3]) for rec in p0.source_map]
         info = {"lines": lines, "entries": entries, "equ": equ,
-                "origins": origins, "source_map": source_map,
+                "origins": list(p0.origins),
+                "source_map": [tuple(rec) for rec in p0.source_map],
                 "names": p5.symbols.names, "kinds": p5.symbols.kind,
                 "values": values}
     return image, errors, unresolved, info
@@ -254,8 +263,12 @@ def main() -> int:
                          "'-' for stdout")
     args = ap.parse_args()
 
-    image, errors, unresolved, info = assemble(
-        args.source, want_listing=bool(args.listing))
+    try:
+        image, errors, unresolved, info = assemble(
+            args.source, want_listing=bool(args.listing))
+    except P0.IncludeError as e:
+        print(f"asm68k: error: {e}", file=sys.stderr)
+        return 2
     if errors or unresolved:
         for e in errors:
             print(f"asm68k: error: {e}", file=sys.stderr)
