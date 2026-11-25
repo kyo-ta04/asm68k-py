@@ -105,16 +105,18 @@ def assemble(path: str, want_listing: bool = False):
     ev = P12.Eval(values)
     decisions, errors = {}, []
     prev = None
+    prev_decisions = None
     for _ in range(12):
         decisions = {r["idx"]: {} for r in mains}
         errors = []
-        P12.pass1(mains, ev, values, decisions, errors)
+        P12.pass1(mains, ev, values, decisions, errors, prev_decisions)
         snap = (tuple(values),
                 tuple(sorted((k, tuple(sorted(v.items())))
                              for k, v in decisions.items())))
         if snap == prev:
             break
         prev = snap
+        prev_decisions = decisions
     entries = [] if want_listing else None
     image, _end = P12.pass2(mains, ev, values, decisions, errors,
                             listing=entries)

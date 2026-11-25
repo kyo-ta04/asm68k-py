@@ -168,6 +168,7 @@ class Ctx:
         self.errors = errors
         self.dec: dict = {}     # frozen pass-1 decisions for this record
         self.pc = 0
+        self.prev_br = None    # previous pass-1 "br" decision (or None)
 
     def addr_decision(self, rec, which):
         key = f"a{which}"
@@ -192,7 +193,19 @@ class Ctx:
             d = "W"
         else:
             disp = target - (self.pc + 2)
-            d = "S" if -126 <= disp <= 129 and disp != 0 else "W"
+            # A shrink to .S moves every downstream label 2 bytes
+            # closer, so the displacement under the .S hypothesis is
+            # disp-2 when the previous pass had this branch wide.
+            # Judging the shrink on the stale (wide) displacement
+            # oscillates -- W -> disp 2 -> S -> disp 0 -> W ... -- and
+            # the 12-pass cap then keeps the invalid S form, whose 0
+            # byte the 68000 reads as "16-bit displacement follows"
+            # (disp-0 branch found by R3 S3-a, 2026-11-23). The .S
+            # displacement is a true signed byte: -128..127, and 0 is
+            # the escape, never a valid short displacement.
+            if self.prev_br == "W" and target > self.pc:
+                disp -= 2
+            d = "S" if -128 <= disp <= 127 and disp != 0 else "W"
         self.dec["br"] = d
         return d
 
@@ -323,6 +336,12 @@ def encode_insn(ctx: Ctx, rec) -> bytes:
         t0 = target if target is not None else pc + 2
         disp = t0 - (pc + 2)
         if d == "S":
+            if disp == 0:
+                # 0 in the displacement byte means "word follows":
+                # a .S branch to the next instruction is unencodable.
+                raise ValueError(
+                    f".S branch displacement 0 is unencodable "
+                    f"(line {rec['line']}): use .W or fall through")
             return pack([0x6000 | (COND[name] << 8) | (disp & 0xFF)])
         return pack([0x6000 | (COND[name] << 8), disp & 0xFFFF])
 
@@ -525,7 +544,7 @@ def fixpoint_equ(equ_recs, ev: Eval, values):
     return pending
 
 
-def pass1(mains, ev, values, decisions, errors):
+def pass1(mains, ev, values, decisions, errors, prev_decisions=None):
     equ_recs = [r for r in mains if r["opcode"] == "EQU"]
     fixpoint_equ(equ_recs, ev, values)
     rec_addr = {}
@@ -565,6 +584,8 @@ def pass1(mains, ev, values, decisions, errors):
         ctx = Ctx(ev, 1, errors)
         ctx.pc = LC
         ctx.dec = decisions[rec["idx"]]
+        if prev_decisions is not None:
+            ctx.prev_br = prev_decisions.get(rec["idx"], {}).get("br")
         try:
             if name == "DC":
                 LC += len(dc_bytes(ctx, rec))
@@ -680,17 +701,20 @@ def main() -> None:
     # like a multi-pass assembler, until nothing moves.
     decisions, rec_addr, errors = {}, {}, []
     prev_snapshot = None
+    prev_decisions = None
     iterations = 0
     for iterations in range(1, 13):
         decisions = {r["idx"]: {} for r in mains}
         errors = []
-        rec_addr = pass1(mains, ev, values, decisions, errors)
+        rec_addr = pass1(mains, ev, values, decisions, errors,
+                         prev_decisions)
         snapshot = (tuple(values),
                     tuple(sorted((k, tuple(sorted(v.items())))
                                  for k, v in decisions.items())))
         if snapshot == prev_snapshot:
             break
         prev_snapshot = snapshot
+        prev_decisions = decisions
     image, end = pass2(mains, ev, values, decisions, errors)
     with open(os.path.join(OUT, "image.bin"), "wb") as f:
         f.write(bytes(image.get(i, 0xFF) for i in range(end)))
