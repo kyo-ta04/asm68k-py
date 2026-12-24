@@ -282,8 +282,17 @@ def imm_words(ctx, rec, which, size):
 
 COND = {"BRA": 0, "BSR": 1, "BHI": 2, "BLS": 3, "BCC": 4, "BCS": 5,
         "BNE": 6, "BEQ": 7, "BVC": 8, "BVS": 9, "BPL": 10, "BMI": 11,
-        "BGE": 12, "BLT": 13, "BGT": 14, "BLE": 15}
-DBCOND = {"DBF": 1, "DBNE": 6, "DBMI": 11}
+        "BGE": 12, "BLT": 13, "BGT": 14, "BLE": 15,
+        "BHS": 4, "BLO": 5}   # unsigned aliases (2026-11-29)
+DBCOND = {"DBT": 0, "DBF": 1, "DBRA": 1, "DBHI": 2, "DBLS": 3,
+          "DBCC": 4, "DBCS": 5, "DBNE": 6, "DBEQ": 7, "DBVC": 8,
+          "DBVS": 9, "DBPL": 10, "DBMI": 11, "DBGE": 12,
+          "DBLT": 13, "DBGT": 14, "DBLE": 15}
+# DBcc completed 2026-11-29 (WANTED.md): DBF/DBNE/DBMI were the
+# original three -- exactly the conditions EhBASIC's source uses,
+# so the encoding (0x50C8 | cond<<8 | reg, word displacement
+# from pc+2) is golden-verified by the byte-identical EhBASIC
+# build.  DBRA is the traditional alias of DBF.
 IMM_GROUP = {"ORI": 0x0000, "ANDI": 0x0200, "SUBI": 0x0400,
              "ADDI": 0x0600, "EORI": 0x0A00, "CMPI": 0x0C00}
 BIT_GROUP = {"BTST": (0x0800, 0x0100), "BCLR": (0x0880, 0x0180),
@@ -464,6 +473,8 @@ def encode_insn(ctx: Ctx, rec) -> bytes:
         return pack([0x4E80 | bits] + ext)
     if name == "RTS":
         return pack([0x4E75])
+    if name == "NOP":
+        return pack([0x4E71])   # added 2026-11-29 (WANTED.md)
 
     if name == "MOVEM":
         sizebit = 1 if size == 2 else 0

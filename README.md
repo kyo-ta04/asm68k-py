@@ -103,10 +103,36 @@ python asm68k.py third_party/ehbasic/basic68k.asm -o _ehbasic.c --check third_pa
 `_ehbasic.lst` には EhBASIC 全体（9,423 行）のリストが出力されます。
 （EMUC68000-PGA2350B 向け設定での再現手順は third_party/ehbasic/NOTICE.md を参照）
 
+## asm68k2.py（単一ファイル版、2026-12-24）
+
+多パス試作（asm68k.py + pass*.py + tapedeck.py）を、普通の2パス・
+アセンブラ1ファイルに書き直した版です。CLI・終了コード・C配列出力は
+旧版互換で、全ゴールデン（tests、EhBASIC v3.54 16,384バイト等）で
+バイト単位一致を確認しています。旧版は物差し／フォールバックとして
+残してあります。
+
+旧版との違い:
+
+- EASy68k書式も受け付けます（`*`コメント、OFFSET、ifeq/ifne/endc、
+  `MOVE.`式のサイズ省略、シフト式、引用符付きINCLUDE）。
+  Lee Davison氏のEhBASIC 3.52 generic原本（EASy68k書式）を直接
+  アセンブルできます（原本は同梱していません。利用者が用意してください）
+- Macro Assembler AS書式（EhBASIC v3.54 MEZ版等）も従来通り組めます
+- 範囲外の明示`.S`分岐は、黙って切り捨てずアセンブルエラーになります
+- 誤入力ではトレースバックを出さず、ファイル:行付きでエラー終了します
+
+```
+python asm68k2.py SOURCE.asm [-o OUT.c] [--name NAME] [--bin OUT.bin] [--list OUT.lst]
+python asm68k2.py SOURCE.asm --check TARGET.c [--array NAME]
+python gate_asm68k2.py   # ゴールデン照合（ローカル入力が無い項目はSKIP）
+```
+
 ## ファイル構成
 
 | ファイル | 役割 |
 |---|---|
+| `asm68k2.py` | 単一ファイル版（2パス、EASy68k/AS両書式） |
+| `gate_asm68k2.py` | asm68k2.pyのゴールデン照合スクリプト |
 | `asm68k.py` | コマンドライン本体（引数処理・各出力の生成） |
 | `pass0.py` | Pass 0: 整形、INCLUDE 展開、EQU 収集 |
 | `pass05.py` | Pass 0.5: 整形済みソースを 32 バイト固定長の中間レコード化 |
