@@ -17,8 +17,10 @@ Dialects accepted by the parser:
     '*' comments, OFFSET layout blocks, ifeq/ifne/endc conditional
     assembly on EQU symbols, size-omitted trailing-dot mnemonics
     (MOVE. = MOVE.W), shift expressions, quoted INCLUDE names.
-Wrapper/target selection is NOT here; that stays in the seikei_pc.py
-front-end.
+With --ehbasic352, the EhBASIC 3.52 PC front-end (seikei shaping +
+target wrapper selection, formerly seikei_pc.py / wrappers.py /
+build352.py) is absorbed into this file as a clearly delimited
+section, so Lee 3.52 generic source -> binary is one script.
 
 Deliberate difference from the old assembler: a .S branch whose
 displacement does not fit in a signed byte (or is 0) is an assembly
@@ -28,6 +30,8 @@ Usage:
     asm68k2.py SOURCE.asm [-o OUT.c] [--name NAME] [--bin OUT.bin]
                [--list OUT.lst]
     asm68k2.py SOURCE.asm --check TARGET.c [--array NAME] [-o OUT.c]
+    asm68k2.py --ehbasic352 board|x68k BASIC.asm BASIC.inc -o OUT.bin
+               [--keep-input FILE]
 
 --bin writes the raw binary image (materialised span, gaps $FF).
 --list writes address + bytes + original source lines (INCLUDEs
@@ -40,6 +44,7 @@ Standard library only, Python 3.10+.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import re
 import struct
@@ -896,9 +901,10 @@ def dc_bytes(ctx: Ctx, ln: Line) -> bytes:
 # ---- assembler ----------------------------------------------------------------
 
 class Assembler:
-    def __init__(self, root_path):
+    def __init__(self, root_path=None):
         self.root_path = root_path
-        self.root_dir = os.path.dirname(os.path.realpath(root_path))
+        self.root_dir = (os.path.dirname(os.path.realpath(root_path))
+                         if root_path else os.getcwd())
         self.lines: list[Line] = []
         self.symbols: dict[str, int | None] = {}
         self.kinds: dict[str, str] = {}
@@ -932,7 +938,17 @@ class Assembler:
         except OSError as e:
             raise AsmError(f"cannot read {canon}: {e.strerror or e}")
         text = data.split(b"\x1a")[0].decode("latin-1")
-        for lineno, raw in enumerate(text.splitlines(), 1):
+        self._load_lines(canon, display, text.splitlines(),
+                         chain, cond_stack)
+
+    def load_lines(self, raw_lines, display="<input>"):
+        """Load source already in memory (used by --ehbasic352)."""
+        canon = os.path.join(os.getcwd(), display)
+        self._load_lines(canon, display, raw_lines,
+                         [(canon, display)], [True])
+
+    def _load_lines(self, canon, display, raw_lines, chain, cond_stack):
+        for lineno, raw in enumerate(raw_lines, 1):
             where = f"{display}:{lineno}"
             ln = parse_line(display, lineno, raw)
             if ln is None:
@@ -1121,8 +1137,11 @@ class Assembler:
             LC += len(data)
         self._fixpoint_equ()
 
-    def assemble(self):
-        self.load()
+    def assemble(self, lines=None, display="<input>"):
+        if lines is None:
+            self.load()
+        else:
+            self.load_lines(lines, display)
         prev = None
         # 12 sizing iterations, matching the old assembler's cap:
         # the MS-BASIC pins are the fixpoint it reaches in 12, and
@@ -1237,7 +1256,321 @@ def extract_c_bytes(path, array):
     return bytes(data)
 
 
+# =====================================================================
+# EhBASIC 3.52-specific section (--ehbasic352 mode)
+# =====================================================================
+# Absorbed 2026-12-24 from seikei_pc.py / wrappers.py / build352.py
+# (A-plan: single script).  This is the PC counterpart of SEIKEI.BAS /
+# SEIKEI-SIM.BAS / SEIKEI-BOARD.BAS: it shapes Lee Davison EhBASIC
+# 3.52 generic source (EASy68k format, supplied by the user; no
+# EhBASIC code is embedded here) into the ASM.BAS/ASMX.BAS internal
+# input format, adds the target wrapper, and assembles in-process.
+#
+#   board  EMUC board wrapper.  Shaped input is byte-identical to
+#          the SEIKEI-BOARD.BAS output (84,802B / 5,522 lines);
+#          binary 13,774B, byte-identical to the ASM.BAS (SIM)
+#          golden.
+#   x68k   Human68k wrapper.  Shaped input is byte-identical to the
+#          SEIKEI.BAS output (86,681B / 5,653 lines); raw assembly
+#          only -- the .X header and relocation table are
+#          ASMX.BAS's job, so this is NOT EHBASIC.X.
+#
+# The wrapper blocks below are our own fixed DATA (same content as
+# the DATA statements embedded in the SEIKEI*.BAS programs), frozen:
+# change them only with a golden re-check.  Borrowings (same as
+# SEIKEI.BAS): token-difference constant table (9 entries), wrapper
+# fixed DATA, one historical BEQ.S LAB_INCT exception line.
+
+EH352_INPUT_PINS = {
+    "x68k": (86681, "5bd0aee9b212e755b988c4b25b693760"),
+    "board": (84802, "7da431dc32bde8f7d97db4d81566158b"),
+}
+EH352_PINS = {
+    "board": (13774, "11e3887debe877d627a320ec9937e641"),
+    "x68k": (13896, "90c002371e3edaba39a1fa0bbdbf9049"),
+}
+
+EH352_WRAPPER_X68K = ['VEC_OUT', ' MOVEM.L D0-D2/A0-A1,-(SP)', ' MOVE.W D0,-(SP)', ' DC.W $FF02', ' ADDQ.L #2,SP', ' MOVEM.L (SP)+,D0-D2/A0-A1', ' RTS', 'VEC_IN', ' MOVEM.L D1-D2/A0-A1,-(SP)', ' LEA INMODE,A0', ' TST.B (A0)', ' BNE.S VIN_SCRIPT', ' LEA PBFLAG,A0', ' TST.B (A0)', ' BEQ.S VIN_POLL', ' LEA PBBYTE,A0', ' MOVEQ #$00,D0', ' MOVE.B (A0),D0', ' CMP.B #$03,D0', ' BEQ.S VIN_TAKEPB', ' MOVE.L 16(SP),D2', ' LEA VCC_RET(PC),A1', ' CMP.L A1,D2', ' BEQ.W VIN_NONE', 'VIN_TAKEPB', ' LEA PBFLAG,A0', ' CLR.B (A0)', ' BRA.S VIN_BYTE', 'VIN_POLL', ' MOVE.W #$00FF,-(SP)', ' DC.W $FF06', ' ADDQ.L #2,SP', ' TST.L D0', ' BMI.W VIN_EOF', ' ANDI.L #$FF,D0', ' BEQ.S VIN_NONE', ' CMP.B #$FF,D0', ' BEQ.S VIN_EOF', ' CMP.B #$03,D0', ' BEQ.S VIN_BYTE', ' MOVE.L 16(SP),D2', ' LEA VCC_RET(PC),A1', ' CMP.L A1,D2', ' BNE.S VIN_BYTE', ' LEA PBBYTE,A0', ' MOVE.B D0,(A0)', ' LEA PBFLAG,A0', ' MOVE.B #$01,(A0)', ' BRA.S VIN_NONE', 'VIN_SCRIPT', ' LEA INPOS,A0', ' MOVE.L (A0),D1', ' LEA INLEN,A1', ' CMP.L (A1),D1', ' BCC.S VIN_EOF', ' LEA INBUF,A0', ' MOVEQ #$00,D0', ' MOVE.B (A0,D1.L),D0', ' CMP.B #$03,D0', ' BEQ.S VIN_TAKE', ' MOVE.L 16(SP),D2', ' LEA VCC_RET(PC),A1', ' CMP.L A1,D2', ' BEQ.S VIN_NONE', 'VIN_TAKE', ' ADDQ.L #1,D1', ' LEA INPOS,A0', ' MOVE.L D1,(A0)', 'VIN_BYTE', ' CMP.B #$1A,D0', ' BEQ.S VIN_EXIT', ' ANDI.L #$FF,D0', ' ORI.B #1,CCR', ' MOVEM.L (SP)+,D1-D2/A0-A1', ' RTS', 'VIN_NONE', ' MOVEQ #$00,D0', ' MOVEM.L (SP)+,D1-D2/A0-A1', ' RTS', 'VIN_EOF', ' MOVE.L 16(SP),D1', ' LEA LAB_1359+4(PC),A0', ' CMP.L A0,D1', ' BEQ.S VIN_EXIT', ' MOVEQ #$00,D0', ' MOVEM.L (SP)+,D1-D2/A0-A1', ' RTS', 'VIN_EXIT', ' DC.W $FF00', 'VEC_LD', ' MOVEQ #$08,D7', ' BRA.W LAB_XERR', 'VEC_SV', ' MOVEQ #$08,D7', ' BRA.W LAB_XERR', 'CODE_START', ' MOVEA.L 32(A0),A1', ' MOVEQ #$00,D1', ' MOVE.B (A1)+,D1', 'CS_SCAN', ' SUBQ.L #1,D1', ' BMI.S CS_PROBE', ' MOVE.B (A1)+,D0', " CMP.B #'-',D0", ' BNE.S CS_SCAN', ' SUBQ.L #1,D1', ' BMI.S CS_PROBE', ' MOVE.B (A1)+,D0', " CMP.B #'s',D0", ' BEQ.S CS_SCRIPT', " CMP.B #'S',D0", ' BEQ.S CS_SCRIPT', " CMP.B #'i',D0", ' BEQ.S CS_INTER', " CMP.B #'I',D0", ' BEQ.S CS_INTER', ' BRA.S CS_SCAN', 'CS_PROBE', ' CLR.L -(SP)', ' CLR.W -(SP)', ' DC.W $FF57', ' LEA 6(SP),SP', ' TST.L D0', ' BLE.S CS_INTER', 'CS_SCRIPT', ' LEA INMODE,A0', ' MOVE.B #$01,(A0)', ' LEA INBUF,A2', ' MOVE.L #65536,D2', ' MOVEQ #$00,D3', 'CS_RD', ' MOVE.L D2,-(SP)', ' MOVE.L A2,-(SP)', ' CLR.W -(SP)', ' DC.W $FF3F', ' LEA 10(SP),SP', ' TST.L D0', ' BLE.S CS_DONE', ' ADDA.L D0,A2', ' ADD.L D0,D3', ' SUB.L D0,D2', ' BNE.S CS_RD', 'CS_DONE', ' LEA INLEN,A0', ' MOVE.L D3,(A0)', ' LEA INPOS,A0', ' CLR.L (A0)', 'CS_INTER', ' LEA RAM_BLOCK,A0', ' MOVE.L #RAM_SIZE,D0']
+EH352_WRAPPER_BOARD = ['ACIAC EQU $0080E001', 'ACIAD EQU $0080E000', 'VEC_OUT', ' SWAP D0', 'CO0', ' MOVE.B ACIAC,D0', ' AND.B #$02,D0', ' BEQ CO0', ' SWAP D0', ' MOVE.B D0,ACIAD', ' RTS', 'VEC_IN', ' MOVE.B ACIAC,D0', ' AND.B #$01,D0', ' BEQ NOCHR', ' MOVE.B ACIAD,D0', ' ORI.B #$00,D0', ' ORI.B #1,CCR', ' RTS', 'NOCHR', ' ORI.B #$00,D0', ' RTS', 'VEC_LD', ' MOVEQ #$08,D7', ' BRA LAB_XERR', 'VEC_SV', ' MOVEQ #$08,D7', ' BRA LAB_XERR', 'CODE_START', ' MOVEA.L #RAM_ADDR,A0', ' MOVE.L #RAM_SIZE,D0']
+
+EH352_HEADER = ["NOVAR EQU 0", "FLASH_SUPPORT EQU 0", "NOBRK EQU 0",
+          " CPU 68000", " SUPMODE ON", " ORG $00000000"]
+EH352_TAIL_X68K = ["INPOS", " DC.L 0", "INLEN", " DC.L 0", "INMODE", " DC.B 0",
+             "PBFLAG", " DC.B 0", "PBBYTE", " DC.B 0", " DC.B 0",
+             "RAM_BLOCK", " DS.B $40000", "INBUF", " DS.B 65536",
+             " END CODE_START"]
+
+EH352_TOKEN_TABLE = {
+    " CMP.W #(IBUFFE-IBUFFS-1),D1": " CMP.W #255,D1",
+    " CMP.B #(TK_DATA-$3A),D0": " CMP.B #73,D0",
+    " SUB.B #(TK_REM-$3A),D0": " SUB.B #85,D0",
+    " CMP.B #(TK_TAB-$80),D0": " CMP.B #40,D0",
+    " ADD.B #(TK_GT-TK_PLUS),D0": " ADD.B #10,D0",
+    " MOVEQ #(TK_LT-TK_PLUS)*4,D1": " MOVEQ #48,D1",
+    " MOVEQ #(TK_GT-TK_PLUS)*4,D1": " MOVEQ #40,D1",
+    " MOVE.W #(TK_EQUAL-TK_PLUS)*4,D1": " MOVE.W #44,D1",
+    " ADDQ.W #(SSTRL-SVARL),A0": " ADDQ.W #4,A0",
+}
+EH352_SPECIAL = {
+    " MOVEQ #TK_ELSE,D3": " MOVE.B #TK_ELSE,D3",
+    " MOVEQ #TK_IF,D4": " MOVE.B #TK_IF,D4",
+    " BCC.S LAB_185E": " BCC LAB_185E",
+    " ADD.B #8,D0": " ADDQ.B #8,D0",
+    " SUB.B #1,NUMEXP(A3)": " SUBQ.B #1,NUMEXP(A3)",
+    " MOVE. D2,D6": " MOVE.W D2,D6",
+    "LAB_CN DC.B 'Can''t continue',$00": 'LAB_CN DC.B "Can\'t continue",$00',
+}
+
+
+def eh352_mech(line):
+    """Mechanical shaping: strip * comments, uppercase outside quotes,
+    collapse whitespace. Return None for empty lines."""
+    out = []
+    q = None
+    i = 0
+    prev_ws = True
+    lead_ws = line[:1] in (" ", "\t")
+    while i < len(line):
+        c = line[i]
+        if q:
+            out.append(c)
+            if c == q:
+                if q == "'" and i + 1 < len(line) and line[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                q = None
+            i += 1
+            prev_ws = False
+            continue
+        if c in "'\"":
+            q = c
+            out.append(c)
+            i += 1
+            prev_ws = False
+            continue
+        if c == "*" and prev_ws:
+            break
+        if c in " \t":
+            if out and out[-1] != " ":
+                out.append(" ")
+            prev_ws = True
+            i += 1
+            continue
+        out.append(c.upper())
+        prev_ws = False
+        i += 1
+    s = "".join(out).strip()
+    if not s:
+        return None
+    return (" " + s) if lead_ws else s
+
+
+def eh352_expr(line):
+    if line in EH352_TOKEN_TABLE:
+        return EH352_TOKEN_TABLE[line]
+    if line in EH352_SPECIAL:
+        return EH352_SPECIAL[line]
+    line = re.sub(r"(?<![\w$])(\d+)<<(\d+)",
+                  lambda m: str(int(m.group(1)) << int(m.group(2))), line)
+    line = re.sub(r"\$([0-9A-F]+)>>N",
+                  lambda m: "$%08X" % (int(m.group(1), 16) >> 2), line)
+    line = re.sub(r" MOVEQ #(\$[89A-F][0-9A-F]),", r" MOVE.B #\1,", line)
+    return line
+
+
+def eh352_process_inc(inc_lines, target):
+    out = []
+    state = 0
+    for raw in inc_lines:
+        m = eh352_mech(raw)
+        if m is None:
+            continue
+        if m.strip() == "OFFSET 0":
+            out.append(" ORG $0000")
+            continue
+        if m.startswith("FILE_BYTE") or m.startswith("FILE_ID"):
+            if state == 0:
+                out.append(" ALIGN 2")
+                state = 1
+            continue
+        if m.strip() == "DC.W 0" and state == 1:
+            continue
+        if m.strip() in ("ORG *", "ORG"):
+            continue
+        if m.startswith("RAM_ADDR") or m.startswith("RAM_SIZE"):
+            if state < 2:
+                if target == "board":
+                    out.append("RAM_ADDR EQU $08000")
+                    out.append("RAM_SIZE EQU $40000")
+                else:
+                    out.append("RAM_SIZE EQU $40000")
+                state = 2
+            continue
+        out.append(eh352_expr(m))
+    return out
+
+
+def eh352_process_asm(asm_lines, target):
+    out = []
+    started = False
+    skip = False
+    vcc = False
+    mq5 = 0
+    for raw in asm_lines:
+        m = eh352_mech(raw)
+        if not started:
+            if m == "LAB_COLD":
+                started = True
+                out.append(m)
+            continue
+        if m is None:
+            continue
+        t = m.strip()
+        if t.startswith("IFEQ ") or t.startswith("IFNE "):
+            # novar = nobrk = 0: ifeq is true, ifne is false
+            skip = t.startswith("IFNE")
+            continue
+        if t == "ENDC":
+            skip = False
+            continue
+        if skip and m != " BEQ.S LAB_INCT":
+            continue
+        if t.startswith("END ") or t == "END":
+            break
+        if m == " MOVEQ #5,D0" and mq5 == 0:
+            mq5 = 1
+            out.append(" MOVEQ #$05,D0")
+        else:
+            out.append(eh352_expr(m))
+        if m == "VEC_CC":
+            vcc = True
+        elif vcc and t == "JSR V_INPT(A3)":
+            if target == "x68k":
+                out.append("VCC_RET")
+            vcc = False
+    if not started:
+        raise ValueError("LAB_COLD not found: not a Lee 3.52 generic source?")
+    return out
+
+
+def eh352_transform(asm_lines, inc_lines, target):
+    """Return the internal-format input lines for target."""
+    if target == "x68k":
+        out = list(EH352_HEADER)
+        out += eh352_process_inc(inc_lines, target)
+        out.append(" ORG $00000000")
+        out += EH352_WRAPPER_X68K
+        out += eh352_process_asm(asm_lines, target)
+        out += EH352_TAIL_X68K
+        return out
+    if target == "board":
+        out = list(EH352_HEADER)
+        out += ["INIVEC", " DC.L RAM_ADDR+RAM_BASE", " DC.L CODE_START"]
+        out += eh352_process_inc(inc_lines, target)
+        out.append(" ORG $0000C0")
+        out += EH352_WRAPPER_BOARD
+        out += eh352_process_asm(asm_lines, target)
+        out.append(" END CODE_START")
+        return out
+    raise ValueError(f"unknown target: {target}")
+
+
+def eh352_check_source(asm_lines, inc_lines):
+    text = "\n".join(asm_lines)
+    inc_text = "\n".join(inc_lines)
+    if ("Enhanced 68k BASIC Version 3.52" not in text
+            or not re.search(r"(?im)^\s*if(eq|ne)\s", text)
+            or "OFFSET" not in inc_text):
+        raise ValueError(
+            "not the Lee 3.52 generic source (EASy68k format): "
+            "banner / conditional assembly / OFFSET not found")
+
+
+
+
+def eh352_build(target, asm_path, inc_path, output, keep_input=None):
+    """Lee 3.52 generic -> shaping -> in-process assembly -> binary."""
+    try:
+        with open(asm_path, "rb") as f:
+            asm_lines = f.read().decode(errors="replace").splitlines()
+        with open(inc_path, "rb") as f:
+            inc_lines = f.read().decode(errors="replace").splitlines()
+    except OSError as e:
+        print(f"asm68k2: error: {e}", file=sys.stderr)
+        return 2
+    try:
+        eh352_check_source(asm_lines, inc_lines)
+        lines = eh352_transform(asm_lines, inc_lines, target)
+    except ValueError as e:
+        print(f"asm68k2: error: {e}", file=sys.stderr)
+        return 2
+
+    input_bytes = ("\n".join(lines) + "\n").encode("ascii")
+    got = hashlib.md5(input_bytes).hexdigest()
+    size, pin = EH352_INPUT_PINS[target]
+    status = "OK" if (len(input_bytes), got) == (size, pin) else "MISMATCH"
+    print(f"input: {len(input_bytes)} bytes, md5 {got} "
+          f"(pin {size} / {pin}) {status}")
+    if status != "OK":
+        print("asm68k2: warning: input differs from the SEIKEI.BAS "
+              "golden; check the source files", file=sys.stderr)
+    if keep_input:
+        try:
+            with open(keep_input, "wb") as f:
+                f.write(input_bytes)
+        except OSError as e:
+            print(f"asm68k2: error: {e}", file=sys.stderr)
+            return 2
+
+    asm = Assembler()
+    try:
+        image = asm.assemble(lines, display="<ehbasic352-input>")
+    except AsmError as e:
+        print(f"asm68k2: error: {e}", file=sys.stderr)
+        return 2
+    base, data = materialize(image)
+    try:
+        with open(output, "wb") as f:
+            f.write(data)
+    except OSError as e:
+        print(f"asm68k2: error: {e}", file=sys.stderr)
+        return 2
+    got = hashlib.md5(data).hexdigest()
+    print(f"output: {output} {len(data)} bytes, md5 {got}")
+    size, pin = EH352_PINS[target]
+    ok = (len(data), got) == (size, pin)
+    print(f"golden pin: {size} / {pin} -> {'OK' if ok else 'MISMATCH'}")
+    if target == "x68k":
+        print("note: x68k raw assembly only; EHBASIC.X needs ASMX.BAS "
+              "(.X header + relocation table)")
+    return 0 if ok else 1
+
+
+def eh352_cli(argv):
+    ap = argparse.ArgumentParser(
+        prog="asm68k2",
+        description="EhBASIC 3.52: Lee generic source -> shaping -> "
+                    "assembly -> binary (single script)")
+    ap.add_argument("--ehbasic352", choices=["board", "x68k"],
+                    required=True, metavar="TARGET",
+                    help="board (EMUC) or x68k (Human68k raw)")
+    ap.add_argument("asm", help="Lee 3.52 generic .asm file (user-supplied)")
+    ap.add_argument("inc", help="Lee 3.52 generic .inc file (user-supplied)")
+    ap.add_argument("-o", "--output", required=True,
+                    help="output binary")
+    ap.add_argument("--keep-input", metavar="FILE",
+                    help="also keep the internal-format input text here")
+    args = ap.parse_args(argv)
+    return eh352_build(args.ehbasic352, args.asm, args.inc,
+                       args.output, args.keep_input)
+
+
 def main(argv=None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    if "--ehbasic352" in argv:
+        return eh352_cli(argv)
     ap = argparse.ArgumentParser(prog="asm68k2", description=__doc__)
     ap.add_argument("source", help="assembly source file (.asm)")
     ap.add_argument("-o", "--output",

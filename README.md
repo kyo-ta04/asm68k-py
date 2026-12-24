@@ -120,10 +120,19 @@ python asm68k.py third_party/ehbasic/basic68k.asm -o _ehbasic.c --check third_pa
 - Macro Assembler AS書式（EhBASIC v3.54 MEZ版等）も従来通り組めます
 - 範囲外の明示`.S`分岐は、黙って切り捨てずアセンブルエラーになります
 - 誤入力ではトレースバックを出さず、ファイル:行付きでエラー終了します
+- `--ehbasic352` モード: EhBASIC 3.52用PC前段（整形＋ターゲット
+  ラッパー選択）をこの1ファイルに吸収してあります。Lee 3.52 generic
+  原本（.asm＋.inc、利用者が用意）から、EMUCボード版バイナリ
+  （13,774バイト、ASM.BAS生成ゴールデンとバイト単位一致）や
+  X68K版の生アセンブル（.Xヘッダ＋再配置テーブルはASMX.BASの担当）
+  まで1コマンドで生成し、入力・出力のピン（サイズ／md5）を照合
+  表示します。EhBASIC本体のコードは同梱していません
 
 ```
 python asm68k2.py SOURCE.asm [-o OUT.c] [--name NAME] [--bin OUT.bin] [--list OUT.lst]
 python asm68k2.py SOURCE.asm --check TARGET.c [--array NAME]
+python asm68k2.py --ehbasic352 board BASIC.asm BASIC.inc -o OUT.bin [--keep-input FILE]
+python asm68k2.py --ehbasic352 x68k  BASIC.asm BASIC.inc -o OUT.bin [--keep-input FILE]
 python gate_asm68k2.py   # ゴールデン照合（ローカル入力が無い項目はSKIP）
 ```
 
@@ -139,7 +148,7 @@ python gate_asm68k2.py   # ゴールデン照合（ローカル入力が無い�
 | `pass12.py` | Pass 1/2: シンボル解決（収束反復）とコード生成 |
 | `tapedeck.py` | パス間の受け渡しに使う「テープ」ストリームのシミュレータ |
 | `recon05.py` | Pass 0.5 設計時に使ったオペランド形状の調査ツール |
-| `tests/` | テストプログラム test1〜test4（ソースとゴールデン C 配列） |
+| `tests/` | テストプログラム test1〜test6（ソースとゴールデン C 配列） |
 | `third_party/ehbasic/` | 検証用 EhBASIC ソース一式（無改変、ライセンス対象外） |
 
 ## 制限（試作由来）

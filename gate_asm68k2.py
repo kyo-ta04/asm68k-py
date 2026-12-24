@@ -315,25 +315,65 @@ def main() -> int:
                "lee352-generic-basic68k.asm")
     lee_inc = (HOME / "workspace/proactivity/ehbasic-lee-original/"
                "lee352-generic-basic68k.inc")
-    if not (lee_asm.exists() and lee_inc.exists()):
+    lee_present = lee_asm.exists() and lee_inc.exists()
+    if not lee_present:
         report_skip("g. Lee 3.52 original direct",
                     "Lee original not present (user-supplied)")
-        n_pass = sum(1 for _, ok in RESULTS if ok)
-        print(f"\ngate_asm68k2: {n_pass}/{len(RESULTS)} PASS"
-              f" ({len(SKIPPED)} skipped)")
-        return 0 if n_pass == len(RESULTS) else 1
-    lee_dir = tmp / "lee"
-    lee_dir.mkdir()
-    shutil.copy(lee_asm, lee_dir / "basic68k.asm")
-    shutil.copy(lee_inc, lee_dir / "Basic68k3.41.inc")
-    r, dt = run([NEW, lee_dir / "basic68k.asm", "-o", tmp / "lee.c",
-                 "--bin", tmp / "lee.bin"])
-    data = (tmp / "lee.bin").read_bytes() \
-        if (tmp / "lee.bin").exists() else b""
-    ok = r.returncode == 0 and "Traceback" not in r.stderr
-    report("g. Lee 3.52 original direct", ok,
-           f"{len(data)}B md5 {hashlib.md5(data).hexdigest()}, {dt:.1f}s"
-           + ("" if ok else f" stderr: {r.stderr.strip()[:200]}"))
+    else:
+        lee_dir = tmp / "lee"
+        lee_dir.mkdir()
+        shutil.copy(lee_asm, lee_dir / "basic68k.asm")
+        shutil.copy(lee_inc, lee_dir / "Basic68k3.41.inc")
+        r, dt = run([NEW, lee_dir / "basic68k.asm", "-o", tmp / "lee.c",
+                     "--bin", tmp / "lee.bin"])
+        data = (tmp / "lee.bin").read_bytes() \
+            if (tmp / "lee.bin").exists() else b""
+        ok = r.returncode == 0 and "Traceback" not in r.stderr
+        report("g. Lee 3.52 original direct", ok,
+               f"{len(data)}B md5 {hashlib.md5(data).hexdigest()}, {dt:.1f}s"
+               + ("" if ok else f" stderr: {r.stderr.strip()[:200]}"))
+
+    # h. --ehbasic352 single-script mode (front-end absorbed)
+    if not lee_present:
+        for tag in ("h. ehbasic352 board", "h2. ehbasic352 x68k",
+                    "h3. ehbasic352 wrong-format"):
+            report_skip(tag, "Lee original not present (user-supplied)")
+    else:
+        out = tmp / "eh352-board.bin"
+        r, dt = run([NEW, "--ehbasic352", "board", lee_asm, lee_inc,
+                     "-o", out])
+        data = out.read_bytes() if out.exists() else b""
+        ok = (r.returncode == 0 and len(data) == 13774
+              and hashlib.md5(data).hexdigest()
+              == "11e3887debe877d627a320ec9937e641"
+              and "golden pin:" in r.stdout and "OK" in r.stdout)
+        report("h. ehbasic352 board", ok,
+               f"{len(data)}B md5 {hashlib.md5(data).hexdigest()}, "
+               f"{dt:.1f}s")
+        out = tmp / "eh352-x68k.bin"
+        inp = tmp / "eh352-x68k-input.txt"
+        r, dt = run([NEW, "--ehbasic352", "x68k", lee_asm, lee_inc,
+                     "-o", out, "--keep-input", inp])
+        data = out.read_bytes() if out.exists() else b""
+        indata = inp.read_bytes() if inp.exists() else b""
+        ok = (r.returncode == 0 and len(indata) == 86681
+              and hashlib.md5(indata).hexdigest()
+              == "5bd0aee9b212e755b988c4b25b693760"
+              and len(data) == 13896
+              and hashlib.md5(data).hexdigest()
+              == "90c002371e3edaba39a1fa0bbdbf9049"
+              and "ASMX.BAS" in r.stdout)
+        report("h2. ehbasic352 x68k", ok,
+               f"input {len(indata)}B md5 "
+               f"{hashlib.md5(indata).hexdigest()}, raw {len(data)}B "
+               f"md5 {hashlib.md5(data).hexdigest()}, {dt:.1f}s")
+        # shaped text fed back as the original must fail gracefully
+        r, dt = run([NEW, "--ehbasic352", "board", inp, inp,
+                     "-o", tmp / "eh352-wrong.bin"])
+        ok = (r.returncode == 2 and "Traceback" not in r.stderr
+              and "not the Lee 3.52 generic source" in r.stderr)
+        report("h3. ehbasic352 wrong-format", ok,
+               f"exit {r.returncode}: {r.stderr.strip()[:100]}")
 
     n_pass = sum(1 for _, ok in RESULTS if ok)
     print(f"\ngate_asm68k2: {n_pass}/{len(RESULTS)} PASS"
